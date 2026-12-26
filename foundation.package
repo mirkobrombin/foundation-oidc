@@ -1,0 +1,17 @@
+format foundation.package/v1
+name oidc
+version 0.1.0
+language 2
+fcs strict
+source src
+test_source tests
+dependency basex ^0.1.0 registry foundation
+dependency fakeserver ^0.1.1 registry foundation scope test
+dependency fetch ^0.1.0 registry foundation
+dependency jose ^0.1.0 registry foundation
+dependency jsontree ^0.1.1 registry foundation
+dependency oauth2 ^0.1.0 registry foundation
+dependency octets ^0.1.5 registry foundation
+dependency sha2 ^0.1.1 registry foundation
+dependency uri ^0.1.2 registry foundation
+dependency vec ^0.1.3 registry foundation

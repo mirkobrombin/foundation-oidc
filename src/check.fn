@@ -1,0 +1,123 @@
+package oidc
+
+import basex
+import jose
+import jsontree
+import oauth2
+import octets
+import sha2
+import std.bytes
+import std.concurrent
+import std.text
+
+// What a proof must be like.
+@concurrent.Transferable()
+struct wish {
+    issuer String
+    audience String
+    // The program that it was made for, or nothing when it does not matter.
+    party String
+    // What the login has sent, or nothing when there was no login.
+    nonce String
+    // The token that came with it, or nothing.
+    access String
+    mayLast bool
+}
+
+fn algorithms() [10]jose.Algorithm {
+    [
+        jose.Algorithm.RS256, .RS384, .RS512, .PS256, .PS384, .PS512, .ES256,
+        .ES384, .ES512, .EdDSA
+    ]
+}
+
+// Checks a proof with the keys of its server.
+fn judge(
+    token String,
+    keys jose.Keys,
+    wanted wish
+) Result<jsontree.Document, String> {
+    const message = jose.Verify(token, keys, algorithms()) else reason {
+        return .Err(reason)
+    }
+    const now = oauth2.Now()
+    var rules = jose.NewRules(wanted.issuer, wanted.audience, now)
+    rules.MayLast = wanted.mayLast
+    const document = rules.Check(message) else reason {
+        return .Err(reason)
+    }
+    const fault = faultOf(document, message.Head, wanted)
+    if fault != "" return .Err(fault)
+    .Ok(document)
+}
+
+fn faultOf(document jsontree.Document, head String, wanted wish) String {
+    if textIn(document, "sub") == "" return "it names nobody"
+    if wanted.nonce != "" && textIn(document, "nonce") != wanted.nonce {
+        return "it belongs to another login"
+    }
+    if wanted.party != "" {
+        const party = textIn(document, "azp")
+        if party != "" && party != wanted.party {
+            return "it was made for another program"
+        }
+        if party == "" && listIn(document, "aud").Len() > 1 {
+            return "it does not say for which program it was made"
+        }
+    }
+    const mark = textIn(document, "at_hash")
+    if mark == "" || wanted.access == "" return ""
+    if mark != halfHash(head, wanted.access) return "the token is another one"
+    ""
+}
+
+// Returns the first half of the hash of a token, as the proof has it.
+fn halfHash(head String, access String) String {
+    const document = jsontree.Parse(head) else {
+        return ""
+    }
+    const name = textIn(document, "alg")
+    const hash = octets.FromBytes(
+        sha2.Sum(kindFor(name), bytes.FromText(access))
+    )
+    basex.Encode(hash.Part(0, hash.Len() / 2), .Base64URL)
+}
+
+fn kindFor(algorithm String) sha2.Kind {
+    if text.EndsWith(algorithm, "256") return .SHA256
+    if text.EndsWith(algorithm, "384") return .SHA384
+    .SHA512
+}
+
+// Checks a proof, with newer keys when those at hand do not fit.
+task checked(
+    $asks Sender<question>,
+    $token String,
+    $wanted wish
+) Result<jsontree.Document, Error> {
+    var after u64 = 0
+    var reason = ""
+    while true {
+        const asking = spawn keysAfter(asks.clone(), after)
+        const done = $asking.wait()
+        const now = done else fault {
+            return .Err(fault)
+        }
+        // There are no newer ones.
+        if now.round == after break
+        const keys = jose.ParseKeys(now.words) else fault {
+            return .Err(.Damaged(reason = fault))
+        }
+        match judge(token, keys, wanted) {
+            Ok(document): {
+                return .Ok(document)
+            }
+            Err(fault): {
+                reason = fault
+            }
+        }
+        if after > 0 || reason != "no key made the signature" break
+        after = now.round
+    }
+    .Err(.Untrusted(reason = reason))
+}

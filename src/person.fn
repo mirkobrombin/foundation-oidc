@@ -1,0 +1,122 @@
+package oidc
+
+import jsontree
+import std.concurrent
+import std.text
+import vec
+
+// Somebody whom a server knows.
+@concurrent.Transferable()
+struct Person {
+    // Holds the server that knows the person.
+    Issuer String
+    // Holds what the server calls the person. It never changes, so keep it
+    // together with `Issuer` to know the person again. An address for mail may
+    // go to somebody else one day.
+    Subject String
+    // Holds the name to show, or nothing.
+    Name String
+    // Holds the address for mail, or nothing.
+    Email String
+    // Tells whether the server has made sure that the address belongs to the
+    // person.
+    IsEmailProven bool
+    // Holds all that the server says, as JSON.
+    Raw String
+
+    // Returns the same person again.
+    fn Copy(self) Person {
+        Person {
+            Issuer = text.Copy(self.Issuer)
+            Subject = text.Copy(self.Subject)
+            Name = text.Copy(self.Name)
+            Email = text.Copy(self.Email)
+            IsEmailProven = self.IsEmailProven
+            Raw = text.Copy(self.Raw)
+        }
+    }
+
+    // Returns another text that the server says, such as `picture`, or nothing.
+    fn Text(self, name String) String {
+        const document = jsontree.Parse(self.Raw) else {
+            return ""
+        }
+        textIn(document, name)
+    }
+
+    // Returns a list of texts, such as `groups`. A single text counts as a list
+    // with one.
+    fn List(self, name String) vec.Vec<String> {
+        const document = jsontree.Parse(self.Raw) else {
+            return vec.New<String>()
+        }
+        listIn(document, name)
+    }
+}
+
+fn personIn(document jsontree.Document, issuer String) Person {
+    const name = "email_verified"
+    // Some servers write it as a text.
+    const isProven = isTrue(document, name) ||
+        textIn(document, name) == "true"
+    Person {
+        Issuer = text.Copy(issuer)
+        Subject = textIn(document, "sub")
+        Name = textIn(document, "name")
+        Email = textIn(document, "email")
+        IsEmailProven = isProven
+        Raw = document.Text()
+    }
+}
+
+fn textIn(document jsontree.Document, name String) String {
+    const node = document.Field(document.Root(), name) else {
+        return ""
+    }
+    const out = document.AsString(node) else {
+        return ""
+    }
+    out
+}
+
+fn isTrue(document jsontree.Document, name String) bool {
+    const node = document.Field(document.Root(), name) else {
+        return false
+    }
+    const out = document.AsBool(node) else {
+        return false
+    }
+    out
+}
+
+fn listIn(document jsontree.Document, name String) vec.Vec<String> {
+    var out = vec.New<String>()
+    const node = document.Field(document.Root(), name) else {
+        return out
+    }
+    const single = textIn(document, name)
+    if single != "" {
+        out.Push(text.Copy(single))
+    }
+    if document.Kind(node) != .List return out
+    document.Each(node, fn(item jsontree.Node) void capture(document, &out) {
+        const word = document.AsString(item) else {
+            return
+        }
+        out.Push(text.Copy(word))
+    })
+    out
+}
+
+fn isListed(document jsontree.Document, name String, word String) bool {
+    var isThere = false
+    listIn(document, name).Each(fn(
+            at usize,
+            one String
+        ) void capture(word, &isThere) {
+            if text.Equal(one, word) {
+                isThere = true
+            }
+        })
+    isThere
+}

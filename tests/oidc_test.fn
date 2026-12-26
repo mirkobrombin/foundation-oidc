@@ -1,0 +1,273 @@
+package oidc
+
+import fakeserver
+import jose
+import jsontree
+import oauth2
+import octets
+import std.format
+import std.text
+import uri
+
+// This key is the example of RFC 8037.
+fn testKey(id String) jose.Key {
+    const source = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"" + id +
+        "\",\"d\":\"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A\",\"x\":" +
+        "\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}"
+    const key = jose.ParseKey(source) else reason {
+        panic(reason)
+    }
+    key
+}
+
+fn keysFor(id String) String {
+    jose.Only(testKey(id)).PublicJSON()
+}
+
+fn signed(claims String) String {
+    const content = octets.FromText(claims)
+    const out = jose.Sign(testKey("k1"), .EdDSA, "JWT", content) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn claims(audience String, more String) String {
+    const now = oauth2.Now()
+    "{\"iss\":\"https://a.example\",\"sub\":\"p1\",\"aud\":" + audience +
+        ",\"iat\":" + format.I64(now) + ",\"exp\":" +
+        format.I64(now + 300) + more + "}"
+}
+
+fn wanting(nonce String, access String) wish {
+    wish {
+        issuer = "https://a.example"
+        audience = "app"
+        party = "app"
+        nonce = text.Copy(nonce)
+        access = text.Copy(access)
+        mayLast = false
+    }
+}
+
+fn judged(token String, keys String, wanted wish) String {
+    const all = jose.ParseKeys(keys) else reason {
+        panic(reason)
+    }
+    match judge(token, all, wanted) {
+        Ok(document): "ok " + textIn(document, "sub")
+        Err(reason): text.Copy(reason)
+    }
+}
+
+test "proofs are checked" {
+    const keys = keysFor("k1")
+    const plain = signed(claims("\"app\"", ",\"nonce\":\"n\""))
+    expect(judged(plain, keys, wanting("n", "")) == "ok p1")
+    expect(judged(plain, keys, wanting("", "")) == "ok p1")
+    const other = judged(plain, keys, wanting("m", ""))
+    expect(other == "it belongs to another login")
+    const stranger = judged(plain, keysFor("k2"), wanting("n", ""))
+    expect(stranger == "no key made the signature")
+    var far = wanting("n", "")
+    far.issuer = "https://b.example"
+    expect(judged(plain, keys, far) == "somebody else made the token")
+    far = wanting("n", "")
+    far.audience = "api"
+    expect(judged(plain, keys, far) == "the token is for another service")
+}
+
+test "a proof is for one program" {
+    const keys = keysFor("k1")
+    const both = "[\"app\",\"api\"]"
+    const many = signed(claims(both, ""))
+    expect(judged(many, keys, wanting("", "")) ==
+        "it does not say for which program it was made")
+    const ours = signed(claims(both, ",\"azp\":\"app\""))
+    expect(judged(ours, keys, wanting("", "")) == "ok p1")
+    const theirs = signed(claims("\"app\"", ",\"azp\":\"api\""))
+    expect(judged(theirs, keys, wanting("", "")) ==
+        "it was made for another program")
+}
+
+test "a proof goes with its token" {
+    const keys = keysFor("k1")
+    const head = "{\"alg\":\"EdDSA\"}"
+    const mark = ",\"at_hash\":\"" + halfHash(head, "a1") + "\""
+    const proof = signed(claims("\"app\"", mark))
+    expect(judged(proof, keys, wanting("", "a1")) == "ok p1")
+    expect(judged(proof, keys, wanting("", "a2")) == "the token is another one")
+    // This is the example of the standard, which uses RS256.
+    expect(halfHash("{\"alg\":\"RS256\"}",
+            "jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y") ==
+        "77QmUPtjPfzWtF2AnpK9RQ")
+}
+
+test "tokens without a real signature are refused" {
+    const keys = keysFor("k1")
+    // The head says that there is no signature.
+    const none = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJwMSJ9."
+    expect(judged(none, keys, wanting("", "")) != "ok p1")
+    const secret = jose.FromSecret("k1", octets.FromText(keys))
+    const content = octets.FromText(claims("\"app\"", ""))
+    const mixed = jose.Sign(secret, .HS256, "JWT", content) else reason {
+        panic(reason)
+    }
+    expect(judged(mixed, keys, wanting("", "")) == "HS256 is not allowed")
+}
+
+fn settings(top String) String {
+    "{\"issuer\":\"https://a.example\",\"authorization_endpoint\":\"" + top +
+        "/in\",\"token_endpoint\":\"" + top + "/token\",\"jwks_uri\":\"" +
+        top + "/keys\",\"userinfo_endpoint\":\"" + top +
+        "/me\",\"end_session_endpoint\":\"" + top + "/out\"," +
+        "\"token_endpoint_auth_methods_supported\":" +
+        "[\"client_secret_post\"]}"
+}
+
+fn provider(top String) Provider {
+    const out = ParseProvider("https://a.example", settings(top)) else reason {
+        panic(Reason(reason))
+    }
+    out
+}
+
+test "a server tells its settings" {
+    const one = provider("https://a.example")
+    expect(one.Keys == "https://a.example/keys" && isInBody(one.Proof))
+    expect(one.Server.Token == "https://a.example/token" && !one.IsNamed)
+    match ParseProvider("https://b.example", settings("")) {
+        Ok(other): expect(false)
+        Err(reason): expect(Reason(reason) == "the answer is wrong: " +
+            "the server calls itself \"https://a.example\"")
+    }
+    const end = "/.well-known/openid-configuration"
+    expect(settingsOf("https://a.example/x/") == "https://a.example/x" + end)
+    expect(settingsOf("https://a.example") == "https://a.example" + end)
+}
+
+test "a login asks for a proof" {
+    const config = NewConfig(provider("https://a.example"), "app", "", "")
+    var more = uri.NewQuery()
+    more.Add("prompt", "login")
+    const login = Begin(config, "email", more)
+    const start = "https://a.example/in?response_type=code&client_id=app&" +
+        "scope=openid+email&state=" + login.State + "&code_challenge="
+    expect(text.StartsWith(login.Address, start))
+    const end = "&prompt=login&nonce=" + login.Nonce
+    expect(text.EndsWith(login.Address, end))
+    expect(login.Nonce != login.State && login.Nonce != login.Verifier)
+    const second = Begin(config, "email openid", uri.NewQuery())
+    expect(text.Contains(second.Address, "&scope=email+openid&"))
+}
+
+test "people have names and groups" {
+    const source = "{\"sub\":\"p1\",\"name\":\"Ada\"," +
+        "\"email\":\"a@b.example\"," +
+        "\"email_verified\":\"true\",\"groups\":[\"x\",\"y\"],\"role\":\"z\"}"
+    const document = jsontree.Parse(source) else reason {
+        panic(reason)
+    }
+    const person = personIn(document, "https://a.example")
+    expect(person.Name == "Ada" && person.IsEmailProven)
+    expect(person.List("groups").Len() == 2 && person.List("role").Len() == 1)
+    expect(person.Text("role") == "z" && person.List("none").Len() == 0)
+}
+
+fn started($script fakeserver.Script) fakeserver.Server {
+    const out = fakeserver.Start($script) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn finished($server fakeserver.Server) void {
+    const fakeserver.Server { Host Port Done } = server
+    const missed = $Done.wait()
+    if missed != "" {
+        panic(missed)
+    }
+}
+
+// Adds an answer to a question that begins and ends as told.
+fn answering(
+    &script fakeserver.Script,
+    start String,
+    end String,
+    body String
+) void {
+    script.ExpectText(start + " HTTP/1.1\r\nHost: ")
+    // The host with its port, whose digits are five.
+    script.Skip(15)
+    script.ExpectText("\r\nUser-Agent: foundation-fetch\r\n" + end)
+    script.SendText(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " +
+        format.U64(text.ByteLen(body)) + "\r\n\r\n" + body
+    )
+    script.Leave()
+}
+
+fn sample() Login {
+    Login { Address = "" State = "s" Verifier = "v" Nonce = "n" }
+}
+
+fn told(result Result<Person, Error>) String {
+    match result {
+        Ok(person): person.Subject + " " + person.Name
+        Err(reason): Reason(reason)
+    }
+}
+
+test "somebody logs in" {
+    var script = fakeserver.NewScript()
+    const access = "a1"
+    const mark = halfHash("{\"alg\":\"EdDSA\"}", access)
+    const proof = signed(claims(
+            "\"app\"",
+            ",\"nonce\":\"n\",\"at_hash\":\"" + mark + "\""
+        ))
+    const form = "grant_type=authorization_code&code=c&code_verifier=v&" +
+        "client_id=app&client_secret=pw"
+    const asked = "Content-Type: application/x-www-form-urlencoded\r\n" +
+        "Accept: application/json\r\nContent-Length: " +
+        format.U64(text.ByteLen(form)) + "\r\n\r\n" + form
+    const answer = "{\"access_token\":\"a1\",\"id_token\":\"" + proof + "\"}"
+    answering(&script, "POST /token", asked, answer)
+    const plain = "Accept: */*\r\n\r\n"
+    answering(&script, "GET /keys", plain, keysFor("k1"))
+    const detail = "Authorization: Bearer a1\r\n" +
+        "Accept: application/json, application/jwt\r\n\r\n"
+    const ada = "{\"sub\":\"p1\",\"name\":\"Ada\"}"
+    answering(&script, "GET /me", detail, ada)
+    answering(&script, "GET /me", detail, "{\"sub\":\"p2\"}")
+    const server = started($script)
+    const top = "http://127.0.0.1:" + format.U64(server.Port)
+    const client = Open(NewConfig(provider(top), "app", "pw", ""))
+    const ending = client.Handle.End($sample(), "?code=c&state=s")
+    const done = $ending.wait()
+    const session = done else reason {
+        panic(Reason(reason))
+    }
+    expect(session.Person.Subject == "p1" && session.Token.Access == "a1")
+    const wanted = [
+        "p1 Ada", "this proves nothing: it is about somebody else"
+    ]
+    for words in wanted {
+        const asking = client.Handle.Details(session)
+        const more = $asking.wait()
+        expect(told(more) == words)
+    }
+    // The keys are here now, so nobody is asked.
+    const checking = client.Handle.Check(proof, "other")
+    const refused = $checking.wait()
+    expect(told(refused) ==
+        "this proves nothing: it belongs to another login")
+    const page = client.Handle.Leave(session, "https://my.example") else {
+        panic("there is no page")
+    }
+    expect(page == top + "/out?id_token_hint=" + proof +
+        "&client_id=app&post_logout_redirect_uri=https%3A%2F%2Fmy.example")
+    const closing = $client.Close()
+    $closing.wait()
+    finished($server)
+}

@@ -1,0 +1,384 @@
+package oidc
+
+import fetch
+import jsontree
+import oauth2
+import std.concurrent
+import std.text
+import uri
+
+// Holds what a server knows about this program.
+@concurrent.Transferable()
+struct Config {
+    // Holds the server.
+    Provider Provider
+    // Holds the name that the server gave to this program.
+    Id String
+    // Holds the secret that belongs to it. It is empty for programs that
+    // cannot keep one, such as those on the computers of others.
+    Secret String
+    // Holds the address that people come back to after the login. The server
+    // has to know it.
+    Redirect String
+    // Tells how the server is reached.
+    Web fetch.Config
+
+    // Returns the same settings again.
+    fn Copy(self) Config {
+        Config {
+            Provider = self.Provider.Copy()
+            Id = text.Copy(self.Id)
+            Secret = text.Copy(self.Secret)
+            Redirect = text.Copy(self.Redirect)
+            Web = self.Web.Copy()
+        }
+    }
+}
+
+// Returns the settings for a program with a name and a secret, which may be
+// empty.
+fn NewConfig(
+    provider Provider,
+    id String,
+    secret String,
+    redirect String
+) Config {
+    Config {
+        Provider = provider.Copy()
+        Id = text.Copy(id)
+        Secret = text.Copy(secret)
+        Redirect = text.Copy(redirect)
+        Web = fetch.Usual()
+    }
+}
+
+fn basisOf(config Config) oauth2.Config {
+    const provider = config.Provider.Copy()
+    var out = oauth2.NewConfig(
+        provider.Server,
+        config.Id,
+        config.Secret,
+        config.Redirect
+    )
+    out.Proof = proofFor(isInBody(provider.Proof))
+    out.Web = config.Web.Copy()
+    out
+}
+
+// A login that has begun. Keep it until the person comes back, in a place that
+// belongs to them, such as their session. All of it is needed then, and nobody
+// else may see `Verifier`.
+@concurrent.Transferable()
+struct Login {
+    // Holds the address of the page to send the person to.
+    Address String
+    // Holds what the person has to bring back.
+    State String
+    // Holds the secret that shows the server that the one who began the login
+    // is the one who ends it.
+    Verifier String
+    // Holds what the proof has to repeat.
+    Nonce String
+}
+
+// Somebody who has logged in.
+@concurrent.Transferable()
+struct Session {
+    // Tells who it is.
+    Person Person
+    // Holds the tokens for the services of the server. `Extra("id_token")` is
+    // the proof itself, which `Leave` wants.
+    Token oauth2.Token
+}
+
+// Begins a login. The scopes, with blanks between them, tell what the program
+// wants to know, such as `openid email profile`. `openid` is added when it is
+// not there. `more` has parameters such as `prompt` or `max_age`.
+fn Begin(config Config, scopes String, more uri.Query) Login {
+    var all = uri.NewQuery()
+    more.Each(fn(name String, value String) void capture(&all) {
+        all.Set(name, value)
+    })
+    const nonce = oauth2.RandomWord()
+    all.Set("nonce", nonce)
+    var wanted = text.Copy(scopes)
+    if !text.Contains(" " + scopes + " ", " openid ") {
+        wanted = "openid"
+        if scopes != "" {
+            wanted = "openid " + scopes
+        }
+    }
+    const login = oauth2.Begin(basisOf(config), wanted, all)
+    const oauth2.Login { Address State Verifier } = login
+    Login {
+        Address = Address
+        State = State
+        Verifier = Verifier
+        Nonce = nonce
+    }
+}
+
+// Asks a server about people, any number of times at once. Give each task a
+// clone of it.
+@concurrent.Transferable()
+struct Handle {
+    // Asks for tokens in all the other ways, such as from another device. A
+    // proof that comes with one of them goes to `Check`.
+    Tokens oauth2.Handle
+    config Config
+    web fetch.Handle
+    asks Sender<question>
+
+    // Returns another handle to the same server.
+    fn Clone(self) Handle {
+        Handle {
+            Tokens = self.Tokens.Clone()
+            config = self.config.Copy()
+            web = self.web.Clone()
+            asks = self.asks.clone()
+        }
+    }
+
+    // Begins a login, as the function `Begin` does.
+    fn Begin(self, scopes String) Login {
+        Begin(self.config, scopes, uri.NewQuery())
+    }
+
+    // Ends a login with the address that the person came back to, and tells who
+    // it is.
+    fn End(self, $login Login, address String) Task<Result<Session, Error>> {
+        spawn end(self.Clone(), $login, text.Copy(address))
+    }
+
+    // Gets new tokens for a session. The person stays the same.
+    fn Refresh(self, $session Session) Task<Result<Session, Error>> {
+        spawn refresh(self.Clone(), $session)
+    }
+
+    // Checks a proof that came in another way, and tells who it is. When a
+    // login of this program was before it, give its nonce, and else nothing.
+    fn Check(self, proof String, nonce String) Task<Result<Person, Error>> {
+        const wanted = self.wishFor(nonce, "")
+        spawn check(self.Clone(), text.Copy(proof), $wanted)
+    }
+
+    // Checks a token that somebody sent to this service, and tells who it is.
+    // The audience is the name that the server gave to the service. Only some
+    // servers give tokens that can be checked so. For the others there is
+    // `Tokens.Introspect`.
+    fn CheckAccess(
+        self,
+        token String,
+        audience String
+    ) Task<Result<Person, Error>> {
+        var wanted = self.wishFor("", "")
+        wanted.audience = text.Copy(audience)
+        wanted.party = ""
+        spawn check(self.Clone(), text.Copy(token), $wanted)
+    }
+
+    // Asks the server for more about the person of a session, such as the
+    // address for mail when the proof does not have it.
+    fn Details(self, session Session) Task<Result<Person, Error>> {
+        spawn details(
+            self.Clone(),
+            session.Token.Header(),
+            text.Copy(session.Person.Subject)
+        )
+    }
+
+    // Returns the address of the page that ends the login at the server too, or
+    // nothing when it has none. The server sends the person to `back` then,
+    // which it has to know.
+    fn Leave(self, session Session, back String) Option<String> {
+        const page = text.Copy(self.config.Provider.Leave)
+        if page == "" return .None
+        var query = uri.NewQuery()
+        const proof = session.Token.Extra("id_token")
+        if proof != "" {
+            query.Add("id_token_hint", proof)
+        }
+        query.Add("client_id", self.config.Id)
+        if back != "" {
+            query.Add("post_logout_redirect_uri", back)
+        }
+        var mark = "?"
+        if text.Contains(page, "?") {
+            mark = "&"
+        }
+        .Some(page + mark + query.Text())
+    }
+
+    fn wishFor(self, nonce String, access String) wish {
+        wish {
+            issuer = text.Copy(self.config.Provider.Issuer)
+            audience = text.Copy(self.config.Id)
+            party = text.Copy(self.config.Id)
+            nonce = text.Copy(nonce)
+            access = text.Copy(access)
+            mayLast = false
+        }
+    }
+}
+
+// Asks a server over connections that it keeps, and keeps its keys.
+struct Client {
+    // Asks the server.
+    Handle Handle
+    tokens own oauth2.Client
+    web own fetch.Client
+    keeping Task<void>
+
+    // Closes the connections. It waits until all clones of the handle are gone.
+    fn Close($self) Task<void> {
+        const Client { Handle tokens web keeping } = self
+        discard Handle
+        spawn closeAll($tokens.Close(), $keeping, $web.Close())
+    }
+}
+
+task closeAll(
+    $tokens Task<void>,
+    $keeping Task<void>,
+    $web Task<void>
+) void {
+    $tokens.wait()
+    $keeping.wait()
+    $web.wait()
+}
+
+// Makes a client. It connects when there is something to ask.
+fn Open(config Config) own Client {
+    const tokens = oauth2.Open(basisOf(config))
+    const web = fetch.Open(config.Web)
+    const Channel { sender receiver } = channel<question>(16)
+    const address = text.Copy(config.Provider.Keys)
+    const handle = Handle {
+        Tokens = tokens.Handle.Clone()
+        config = config.Copy()
+        web = web.Handle.Clone()
+        asks = sender
+    }
+    const keeping = spawn keepKeys(web.Handle.Clone(), $address, $receiver)
+    own Client {
+        Handle = handle
+        tokens = tokens
+        web = web
+        keeping = keeping
+    }
+}
+
+// Tells whether the server that sent the person back did not say its name
+// although it always does.
+fn isNameless(provider Provider, address String) bool {
+    provider.IsNamed && !text.Contains(address, "iss=")
+}
+
+task end(
+    $handle Handle,
+    $login Login,
+    $address String
+) Result<Session, Error> {
+    const Login { Address State Verifier Nonce } = login
+    if Nonce == "" return .Err(untrusted("the login has no nonce"))
+    if isNameless(handle.config.Provider, address) {
+        return .Err(untrusted("the server does not say its name"))
+    }
+    const basis = oauth2.Login {
+        Address = Address
+        State = State
+        Verifier = Verifier
+    }
+    const asking = handle.Tokens.End(basis, address)
+    const done = $asking.wait()
+    const token = done else reason {
+        return .Err(.Login(error = reason))
+    }
+    const proof = token.Extra("id_token")
+    if proof == "" return .Err(untrusted("there is no proof"))
+    const wanted = handle.wishFor(Nonce, token.Access)
+    const checking = spawn check($handle, $proof, $wanted)
+    const judged = $checking.wait()
+    const person = judged else reason {
+        return .Err(reason)
+    }
+    .Ok(Session { Person = person Token = token })
+}
+
+task check(
+    $handle Handle,
+    $proof String,
+    $wanted wish
+) Result<Person, Error> {
+    const issuer = text.Copy(wanted.issuer)
+    const checking = spawn checked(handle.asks.clone(), $proof, $wanted)
+    const judged = $checking.wait()
+    const document = judged else reason {
+        return .Err(reason)
+    }
+    .Ok(personIn(document, issuer))
+}
+
+task refresh($handle Handle, $session Session) Result<Session, Error> {
+    const Session { Person Token } = session
+    const asking = handle.Tokens.Refresh(Token)
+    const done = $asking.wait()
+    const token = done else reason {
+        return .Err(.Login(error = reason))
+    }
+    const proof = token.Extra("id_token")
+    // Most servers do not send another one.
+    if proof == "" return .Ok(Session { Person = Person Token = token })
+    const wanted = handle.wishFor("", token.Access)
+    const checking = spawn check($handle, $proof, $wanted)
+    const judged = $checking.wait()
+    const person = judged else reason {
+        return .Err(reason)
+    }
+    const same = only($person, Person.Subject) else reason {
+        return .Err(reason)
+    }
+    .Ok(Session { Person = same Token = token })
+}
+
+task details(
+    $handle Handle,
+    $header String,
+    $subject String
+) Result<Person, Error> {
+    const address = text.Copy(handle.config.Provider.Details)
+    if address == "" return .Err(.Login(error = .Unsupported))
+    var request = fetch.Get(address)
+    request.Headers.Add("Authorization", header)
+    request.Headers.Add("Accept", "application/json, application/jwt")
+    // A token does not follow to other addresses.
+    request.Links = 0
+    const asking = spawn load(handle.web.Clone(), $request)
+    const done = $asking.wait()
+    const words = done else reason {
+        return .Err(reason)
+    }
+    if text.StartsWith(words, "ey") {
+        // The server has signed it.
+        var wanted = handle.wishFor("", "")
+        wanted.mayLast = true
+        const checking = spawn check($handle, $words, $wanted)
+        const judged = $checking.wait()
+        const person = judged else reason {
+            return .Err(reason)
+        }
+        return only($person, subject)
+    }
+    const document = jsontree.Parse(words) else reason {
+        return .Err(.Damaged(reason = reason))
+    }
+    only($personIn(document, handle.config.Provider.Issuer), subject)
+}
+
+// Lets only the person through that is meant.
+fn only($person Person, subject String) Result<Person, Error> {
+    if person.Subject == "" || person.Subject != subject {
+        return .Err(untrusted("it is about somebody else"))
+    }
+    .Ok(person)
+}

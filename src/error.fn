@@ -1,0 +1,40 @@
+package oidc
+
+import fetch
+import oauth2
+import std.text
+
+// Tells why nobody was let in.
+enum Error {
+    // The login or the token did not work out.
+    Login(error oauth2.Error)
+    // The server could not be asked for its settings, its keys or the details
+    // of somebody.
+    Web(error fetch.Error)
+    // The server gave an answer that makes no sense, for the reason given.
+    Damaged(reason String)
+    // What came does not prove who somebody is, for the reason given. Nobody
+    // may be let in with it.
+    Untrusted(reason String)
+    // The client was closed.
+    Gone
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        Login(error): oauth2.Reason(error)
+        Web(error): fetch.Reason(error)
+        Damaged(reason): "the answer is wrong: " + reason
+        Untrusted(reason): "this proves nothing: " + reason
+        Gone: "the client is gone"
+    }
+}
+
+fn damaged(reason String) Error {
+    .Damaged(reason = text.Copy(reason))
+}
+
+fn untrusted(reason String) Error {
+    .Untrusted(reason = text.Copy(reason))
+}

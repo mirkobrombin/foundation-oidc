@@ -1,0 +1,141 @@
+package oidc
+
+import fetch
+import jsontree
+import oauth2
+import octets
+import std.concurrent
+import std.format
+import std.text
+
+// A server that knows people.
+@concurrent.Transferable()
+struct Provider {
+    // Holds the name of the server, which is an address. Each proof has to come
+    // from it.
+    Issuer String
+    // Holds the addresses for logins and tokens.
+    Server oauth2.Server
+    // Tells how the server wants a secret.
+    Proof oauth2.Proof
+    // Holds where the keys of the server are.
+    Keys String
+    // Holds where more is told about a person, or nothing.
+    Details String
+    // Holds the page that ends the login at the server too, or nothing.
+    Leave String
+    // Tells whether the server always says its name when a person comes back.
+    IsNamed bool
+
+    // Returns the same settings again.
+    fn Copy(self) Provider {
+        Provider {
+            Issuer = text.Copy(self.Issuer)
+            Server = self.Server.Copy()
+            Proof = proofFor(isInBody(self.Proof))
+            Keys = text.Copy(self.Keys)
+            Details = text.Copy(self.Details)
+            Leave = text.Copy(self.Leave)
+            IsNamed = self.IsNamed
+        }
+    }
+}
+
+fn isInBody(proof oauth2.Proof) bool {
+    match proof {
+        Body: true
+        Header: false
+    }
+}
+
+fn proofFor(inBody bool) oauth2.Proof {
+    if inBody return .Body
+    .Header
+}
+
+// Returns where a server tells its settings.
+fn settingsOf(issuer String) String {
+    const end = "/.well-known/openid-configuration"
+    if !text.EndsWith(issuer, "/") return issuer + end
+    const data = octets.FromText(issuer)
+    const start = data.Part(0, data.Len() - 1).Text() else {
+        return issuer + end
+    }
+    start + end
+}
+
+// Asks a server for its settings, such as `https://accounts.google.com`. The
+// name must be written as the server writes it.
+fn Discover(issuer String, web fetch.Config) Task<Result<Provider, Error>> {
+    spawn discover(text.Copy(issuer), web.Copy())
+}
+
+task discover(
+    $issuer String,
+    $config fetch.Config
+) Result<Provider, Error> {
+    const client = fetch.Open(config)
+    const address = settingsOf(issuer)
+    const request = fetch.Get(address)
+    const asking = spawn load(client.Handle.Clone(), $request)
+    const done = $asking.wait()
+    const closing = $client.Close()
+    $closing.wait()
+    const words = done else reason {
+        return .Err(reason)
+    }
+    ParseProvider(issuer, words)
+}
+
+// Reads the settings of a server from JSON, and checks that they are its own.
+fn ParseProvider(issuer String, source String) Result<Provider, Error> {
+    const document = jsontree.Parse(source) else reason {
+        return .Err(.Damaged(reason = reason))
+    }
+    const name = textIn(document, "issuer")
+    if name == "" || name != issuer {
+        return .Err(damaged("the server calls itself \"" + name + "\""))
+    }
+    var server = oauth2.NewServer(
+        textIn(document, "authorization_endpoint"),
+        textIn(document, "token_endpoint")
+    )
+    server.Device = textIn(document, "device_authorization_endpoint")
+    server.Revoke = textIn(document, "revocation_endpoint")
+    server.Introspect = textIn(document, "introspection_endpoint")
+    server.Issuer = text.Copy(name)
+    const keys = textIn(document, "jwks_uri")
+    if keys == "" return .Err(damaged("there is no address of the keys"))
+    const field = "token_endpoint_auth_methods_supported"
+    const isBody = isListed(document, field, "client_secret_post") &&
+        !isListed(document, field, "client_secret_basic")
+    const named = "authorization_response_iss_parameter_supported"
+    .Ok(Provider {
+        Issuer = name
+        Server = server
+        Proof = proofFor(isBody)
+        Keys = keys
+        Details = textIn(document, "userinfo_endpoint")
+        Leave = textIn(document, "end_session_endpoint")
+        IsNamed = isTrue(document, named)
+    })
+}
+
+// Gets a small text.
+task load($web fetch.Handle, $request fetch.Request) Result<String, Error> {
+    var question = request
+    question.Limit = 1048576
+    const asking = web.Send($question)
+    const done = $asking.wait()
+    const answer = done else reason {
+        return .Err(.Web(error = reason))
+    }
+    if !answer.IsFine() {
+        const status = format.U64(answer.Status)
+        return .Err(damaged("the server answers with " + status))
+    }
+    const words = answer.Text() else {
+        return .Err(damaged("it is not a text"))
+    }
+    .Ok(words)
+}

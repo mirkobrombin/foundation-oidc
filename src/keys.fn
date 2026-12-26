@@ -1,0 +1,102 @@
+package oidc
+
+import fetch
+import jose
+import oauth2
+import std.concurrent
+import std.text
+
+// The keys of a server as they were at some time.
+@concurrent.Transferable()
+struct known {
+    words String
+    round u64
+
+    fn copy(self) known {
+        known { words = text.Copy(self.words) round = self.round }
+    }
+}
+
+@concurrent.Transferable()
+struct outcome {
+    result Result<known, Error>
+}
+
+// Asks for the keys. They have to be newer than those of a round that did not
+// help, if there may be newer ones.
+@concurrent.Transferable()
+struct question {
+    after u64
+    reply Sender<outcome>
+}
+
+task keysAfter($asks Sender<question>, after u64) Result<known, Error> {
+    const Channel { sender receiver } = channel<outcome>(1)
+    const sent = asks.send(question { after = after reply = sender })
+    sent else {
+        return .Err(.Gone)
+    }
+    const reply = receiver.receive() else {
+        return .Err(.Gone)
+    }
+    const outcome { result } = reply
+    result
+}
+
+// Keeps the keys for an hour, and looks for newer ones when a proof was made
+// with a key that is not among them, but not all the time: anybody can send
+// proofs that are wrong.
+task keepKeys(
+    $web fetch.Handle,
+    $address String,
+    $asks Receiver<question>
+) void {
+    var now = known { words = "" round = 0 }
+    var tried i64 = 0
+    while true {
+        const next = asks.receive() else {
+            break
+        }
+        const question { after reply } = next
+        const age = oauth2.Now() - tried
+        const isOld = age >= 3600 || (after == now.round && age >= 10)
+        if now.round > 0 && !isOld {
+            // Whoever asked may be gone.
+            discard reply.send(outcome { result = .Ok(now.copy()) })
+            continue
+        }
+        tried = oauth2.Now()
+        const asking = spawn loadKeys(web.Clone(), text.Copy(address))
+        const done = $asking.wait()
+        match done {
+            Ok(words): {
+                now = known { words = words round = now.round + 1 }
+            }
+            Err(reason): {
+                if now.round == 0 {
+                    // The same as above.
+                    discard reply.send(outcome { result = .Err(reason) })
+                    continue
+                }
+            }
+        }
+        // The same as above.
+        discard reply.send(outcome { result = .Ok(now.copy()) })
+    }
+}
+
+task loadKeys($web fetch.Handle, $address String) Result<String, Error> {
+    const request = fetch.Get(address)
+    const asking = spawn load($web, $request)
+    const done = $asking.wait()
+    const words = done else reason {
+        return .Err(reason)
+    }
+    match jose.ParseKeys(words) {
+        Ok(keys): {}
+        Err(reason): {
+            return .Err(.Damaged(reason = reason))
+        }
+    }
+    .Ok(words)
+}
